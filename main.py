@@ -1,10 +1,9 @@
-
 import json
-import os
 import re
+import time
 from pathlib import Path
 
-from dotenv import load_dotenv
+from dotenv import dotenv_values
 from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
@@ -24,18 +23,48 @@ def main():
     # CONFIGURAÇÕES
 
     pasta = Path(__file__).resolve().parent
-    load_dotenv(pasta / '.env')
+    # Lê diretamente o arquivo .env, sem usar variáveis antigas do terminal.
+    config = dotenv_values(pasta / '.env', interpolate=False)
+    LOGIN = config.get('C6_LOGIN')
+    SENHA = config.get('C6_SENHA')
+    CPF = re.sub(r'\D', '', config.get('CPF_CLIENTE') or '')
+    HEADLESS = (config.get('HEADLESS') or 'false').strip().lower() == 'true'
+    ESPERA_APOS_PESQUISA = 5  # segundos após pressionar Enter
+    ESTABILIDADE_CARD = 1  # segundos sem mudança no texto do card
 
-    LOGIN = os.getenv('C6_LOGIN')
-    SENHA = os.getenv('C6_SENHA')
-    CPF = re.sub(r'\D', '', os.getenv('CPF_CLIENTE', ''))
-    HEADLESS = os.getenv('HEADLESS', 'false').strip().lower() == 'true'
+    destino = pasta / 'resultados' / 'resultado_c6.json'
+    destino.parent.mkdir(parents=True, exist_ok=True)
+
+    def salvar_resultado(dados):
+        # Substituição atômica para evitar leitura de JSON parcialmente gravado.
+        temporario = destino.with_suffix('.json.tmp')
+        temporario.write_text(
+            json.dumps(dados, ensure_ascii=False, indent=4),
+            encoding='utf-8'
+        )
+        temporario.replace(destino)
+
+    def falha(motivo, etapa_atual):
+        salvar_resultado({
+            'sucesso': False,
+            'cpf_consultado': CPF,
+            'etapa': etapa_atual,
+            'erro': motivo
+        })
+        print(f'Falha: {motivo} | Etapa: {etapa_atual}')
+        return 1
+
+    # Invalida o resultado anterior antes de iniciar uma nova consulta.
+    salvar_resultado({
+        'sucesso': False,
+        'status': 'em_andamento',
+        'cpf_consultado': CPF
+    })
 
     URL = 'https://c6auto.com.br/originacaolojista/shopkeeper-panel'
 
     if not LOGIN or not SENHA or len(CPF) != 11:
-        print('Verifique as configurações do .env.')
-        return 1
+        return falha('Verifique C6_LOGIN, C6_SENHA e CPF_CLIENTE no .env.', 'Configuração')
 
     # XPATHS
 
@@ -49,11 +78,15 @@ def main():
 
     CPF_XPATH = '/html/body/app-root/div/app-shopkeeper-panel/app-search-proposal/div/div[1]/div[1]/input'
 
-    PRIMEIRO_CARD = '/html/body/app-root/div/app-shopkeeper-panel/app-search-proposal/div/div[2]/div[1]/div[2]/h4'
+    LISTA = '/html/body/app-root/div/app-shopkeeper-panel/app-search-proposal/div/div[2]'
+    PRIMEIRO_CARD_CONTAINER = LISTA + '/div[1]'
+    PRIMEIRO_CARD = PRIMEIRO_CARD_CONTAINER + '/div[2]/h4'
 
     BASE = '/html/body/app-root/div/app-monitoring-panel-proposal/section/app-monitoring-panel-header'
 
     NUMERO_PROPOSTA = BASE + '/div/div[2]/div/div/div[1]/div/small'
+
+    ETAPA_PROPOSTA = '/html/body/app-root/div/app-monitoring-panel-proposal/section/app-monitoring-panel-header-two/section/div/div/div[2]/div[1]/div[1]/span'
 
     ABRIR_RESUMO = BASE + '/div/div[2]/div/div/div[1]/a'
 
@@ -169,6 +202,92 @@ def main():
 
             return False
 
+        def extrair_campos(texto):
+            """Extrai os campos pelo rótulo, sem depender da ordem das linhas."""
+            linhas = [linha.strip() for linha in texto.splitlines() if linha.strip()]
+            rotulos = {
+                'valor_financiado': r'valor\s+(?:total\s+)?financiado',
+                'valor_liberado_ao_cliente': r'valor\s+liberado\s+(?:ao|para\s+o)\s+cliente',
+                'qtd_parcelas': r'(?:qtd\.?\s*(?:de\s+)?parcelas|quantidade\s+de\s+parcelas|n[úu]mero\s+de\s+parcelas|n[º°o]\.?\s*(?:de\s+)?parcelas|parcelas)',
+                'seguro_protecao_financeira': r'seguro\s*[-–—]?\s*(?:de\s+)?prote[çc][ãa]o\s+financeira',
+            }
+            moeda = r'(?:R\$\s*)?(?:\d{1,3}(?:\.\d{3})+|\d+)(?:,\d{2})?'
+            padroes = {
+                'valor_financiado': moeda,
+                'valor_liberado_ao_cliente': moeda,
+                'qtd_parcelas': r'\d+(?:\s*(?:x|parcelas?|meses?))?',
+                'seguro_protecao_financeira': (
+                    moeda + r'|sim|n[ãa]o(?:\s+contratad[oa])?|contratad[oa]|'
+                    r'com\s+seguro|sem\s+seguro|inclus[oa]|n[ãa]o\s+se\s+aplica|'
+                    r'n[ãa]o\s+informado|n[ãa]o\s+inclus[oa]|[-–—]|N/A'
+                ),
+            }
+            campos = dict.fromkeys(rotulos)
+
+            for chave, rotulo in rotulos.items():
+                for i, linha in enumerate(linhas):
+                    m = re.match(r'^\s*(?:' + rotulo + r')(?=\s|:|[-–—]|$)\s*[:\-–—]?\s*(.*)$', linha, re.I)
+                    if not m:
+                        continue
+                    valor = m.group(1).strip()
+                    if not valor and i + 1 < len(linhas):
+                        valor = linhas[i + 1]
+                        # Alguns componentes mostram R$ e o número em linhas separadas.
+                        if valor == 'R$' and i + 2 < len(linhas):
+                            valor += ' ' + linhas[i + 2]
+                    elif valor == 'R$' and i + 1 < len(linhas):
+                        valor += ' ' + linhas[i + 1]
+                    # Não confunde o título ou o valor de outro campo com este campo.
+                    if not re.fullmatch(padroes[chave], valor, re.I):
+                        continue
+                    campos[chave] = int(re.match(r'\d+', valor).group()) if chave == 'qtd_parcelas' else valor
+                    break
+            return campos
+
+        def estado_primeiro_card():
+            """Lê o texto do primeiro card, sem depender do ID do DOM."""
+            for card in driver.find_elements(By.XPATH, PRIMEIRO_CARD_CONTAINER):
+                if card.is_displayed():
+                    conteudo = ' '.join(card.text.split())
+                    if conteudo:
+                        return conteudo
+            return None
+
+        def cpf_digitado():
+            campo_atual = driver.find_element(By.XPATH, CPF_XPATH)
+            return re.sub(r'\D', '', campo_atual.get_property('value') or '')
+
+        ultimo_estado = None
+        estavel_desde = None
+
+        def clicar_resultado_atual(d):
+            nonlocal ultimo_estado, estavel_desde
+
+            estado = estado_primeiro_card()
+
+            # Não abre o card anterior nem um card vazio.
+            if not estado or estado == card_anterior:
+                ultimo_estado = None
+                estavel_desde = None
+                return False
+
+            # Aguarda o card parar de mudar antes de clicar.
+            agora = time.monotonic()
+            if estado != ultimo_estado:
+                ultimo_estado = estado
+                estavel_desde = agora
+                return False
+
+            if agora - estavel_desde < ESTABILIDADE_CARD:
+                return False
+
+            elemento = EC.element_to_be_clickable((By.XPATH, PRIMEIRO_CARD))(d)
+            if not elemento or estado_primeiro_card() != estado:
+                return False
+
+            elemento.click()
+            return True
+
         # 1. ACESSAR PORTAL
 
         etapa = 'Acessar portal'
@@ -201,27 +320,39 @@ def main():
             lambda d: localizar_abas(CPF_XPATH)
         )
 
-        campo.clear()
+        # Guarda o card que já estava na tela antes da pesquisa.
+        card_anterior = estado_primeiro_card()
+
+        print(f'CPF consultado: ***.***.***-{CPF[-2:]}')
+        campo.click()
+        campo.send_keys(Keys.CONTROL, 'a')
+        campo.send_keys(Keys.BACKSPACE)
         campo.send_keys(CPF)
+
+        # Confirma o valor real da caixa, inclusive se houver máscara.
+        espera(10).until(lambda d: cpf_digitado() == CPF)
+        print('CPF digitado confirmado.')
         campo.send_keys(Keys.ENTER)
 
-        # 4. ABRIR PRIMEIRA PROPOSTA
+        print(f'Aguardando {ESPERA_APOS_PESQUISA} segundos para atualizar os cards...')
+        time.sleep(ESPERA_APOS_PESQUISA)
 
-        etapa = 'Abrir primeira proposta'
+        # 4. ABRIR PRIMEIRA PROPOSTA DA PESQUISA ATUAL
+
+        etapa = 'Aguardar atualização dos cards e abrir primeira proposta'
         print(etapa)
 
-        clicar(PRIMEIRO_CARD)
+        try:
+            espera().until(clicar_resultado_atual)
+        except TimeoutException:
+            return falha(
+                'Nenhum primeiro card novo e estável foi encontrado após a pesquisa. '
+                'Confira se há propostas para o CPF informado.',
+                etapa
+            )
+        print('Card atualizado. Proposta aberta.')
 
-        # 5. CAPTURAR NÚMERO DA PROPOSTA
-
-        etapa = 'Capturar número da proposta'
-        print(etapa)
-
-        numero_proposta = espera().until(
-            lambda d: capturar_texto(NUMERO_PROPOSTA)
-        )
-
-        # 6. ABRIR RESUMO
+        # 5. ABRIR RESUMO
 
         etapa = 'Abrir resumo'
         print(etapa)
@@ -230,7 +361,7 @@ def main():
 
         localizar(CABECALHO)
 
-        # 7. TENTAR EXPANSÃO AUTOMÁTICA
+        # 6. TENTAR EXPANSÃO AUTOMÁTICA
 
         etapa = 'Expandir informações'
         print(etapa)
@@ -298,7 +429,7 @@ def main():
 
                 texto = False
 
-        # 8. IDENTIFICAR CLIQUE MANUAL
+        # 7. IDENTIFICAR CLIQUE MANUAL
 
         if not texto:
 
@@ -309,7 +440,7 @@ def main():
                     'Execute com HEADLESS=false.'
                 )
 
-                return 1
+                return falha('Expansão automática falhou.', etapa)
 
             etapa = 'Identificar clique manual'
 
@@ -430,15 +561,54 @@ def main():
                     'não foi identificado.'
                 )
 
-        # 9. CAPTURAR INFORMAÇÕES
+        # 8. CAPTURAR INFORMAÇÕES
 
         etapa = 'Capturar informações'
         print(etapa)
 
+        texto = capturar_texto(INFORMACOES) or texto
+
+        # 9. CAPTURAR NÚMERO DA PROPOSTA APENAS NO FINAL
+
+        etapa = 'Capturar número da proposta'
+        print(etapa)
+
+        # Lê o texto do XPath original, mesmo com o resumo aberto.
+        # Não compara com nenhum número anterior.
+        numero_proposta = espera().until(
+            lambda d: (
+                d.find_element(By.XPATH, NUMERO_PROPOSTA)
+                .get_property('textContent') or ''
+            ).strip()
+        )
+
+        # Captura a etapa exibida no XPath informado, sem comparações.
+        etapa = 'Capturar etapa da proposta'
+        print(etapa)
+        try:
+            etapa_proposta = espera(10).until(
+                lambda d: (
+                    d.find_element(By.XPATH, ETAPA_PROPOSTA)
+                    .get_property('textContent') or ''
+                ).strip()
+            )
+        except TimeoutException:
+            etapa_proposta = None
+            print('Etapa da proposta não localizada no XPath informado.')
+
+        campos = extrair_campos(texto)
+        for chave, valor in campos.items():
+            if valor is None:
+                print(f'Campo não localizado no texto: {chave}')
+
+        # A identificação do cliente será conferida manualmente.
         resultado = {
             'sucesso': True,
-            'cpf_cliente': CPF,
+            'cpf_validado': False,
+            'cpf_consultado': CPF,
             'numero_proposta': numero_proposta,
+            'etapa_proposta': etapa_proposta,
+            **campos,
             'informacoes': [
                 linha.strip()
                 for linha in texto.splitlines()
@@ -451,21 +621,7 @@ def main():
 
         etapa = 'Salvar resultado'
 
-        destino = pasta / 'resultados' / 'resultado_c6.json'
-
-        destino.parent.mkdir(
-            parents=True,
-            exist_ok=True
-        )
-
-        destino.write_text(
-            json.dumps(
-                resultado,
-                ensure_ascii=False,
-                indent=4
-            ),
-            encoding='utf-8'
-        )
+        salvar_resultado(resultado)
 
         print('\n====================================')
         print('CONSULTA FINALIZADA COM SUCESSO!')
@@ -475,15 +631,10 @@ def main():
         return 0
 
     except TimeoutException:
-
-        print(f'\nTempo limite excedido na etapa: {etapa}')
-        return 1
+        return falha('Tempo limite excedido; resultado não confirmado.', etapa)
 
     except Exception as erro:
-
-        print(f'\nErro na etapa: {etapa}')
-        print(f'Tipo: {type(erro).__name__}')
-        return 1
+        return falha(type(erro).__name__, etapa)
 
     finally:
 
