@@ -1,0 +1,20 @@
+# Modelo — confirmar usuário, diretório e porta na implantação.
+[Unit]
+Description=Auto-Verif C6 - API e worker Selenium
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=node
+WorkingDirectory=/home/node/Auto-Verif-C6
+ExecStart=/home/node/Auto-Verif-C6/.venv/bin/python -u /home/node/Auto-Verif-C6/main.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target

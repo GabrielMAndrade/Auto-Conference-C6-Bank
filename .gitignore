@@ -1,12 +1,14 @@
-.venv/
-venv/
 .env
 .env.*
 !.env.example
+.venv/
+venv/
 __pycache__/
 *.py[cod]
+.pytest_cache/
+dados/
 resultados/
-resultado_c6.json
+*.sqlite3*
 *.log
 .vscode/
 .idea/
