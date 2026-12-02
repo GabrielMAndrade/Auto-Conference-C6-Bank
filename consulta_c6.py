@@ -61,14 +61,10 @@ def consultar_c6(cpf, config):
 
     PAINEL = BASE + '/app-proposal-summary/mat-sidenav-container/mat-sidenav/div/div[2]/div/div[4]'
 
-    CABECALHO = PAINEL + '/div[1]'
+    # XPath do título confirmado no Console do Chrome.
+    XPATH_EXPANSAO = PAINEL + '/div/span'
 
     INFORMACOES = PAINEL + '/div[2]'
-
-    # Preencher posteriormente com o XPath
-    # identificado pelo clique manual.
-
-    XPATH_APRENDIDO = config.get('XPATH_EXPANSAO') or ''
 
     # CONFIGURAÇÃO DO NAVEGADOR
 
@@ -339,207 +335,40 @@ def consultar_c6(cpf, config):
 
         clicar(ABRIR_RESUMO)
 
-        localizar(CABECALHO)
-
-        # 6. TENTAR EXPANSÃO AUTOMÁTICA
+        # 6. EXPANDIR PELO TITULO (MESMO CLIQUE TESTADO NO CONSOLE)
 
         etapa = 'Expandir informações'
-        print(etapa)
+        print(etapa, flush=True)
 
-        texto = capturar_texto(INFORMACOES)
+        def expandir_pelo_titulo(d):
+            # Se a seção já estiver aberta, não clicar novamente.
+            if capturar_texto(INFORMACOES):
+                return True
 
-        if not texto:
+            titulo = EC.visibility_of_element_located(
+                (By.XPATH, XPATH_EXPANSAO)
+            )(d)
+            if not titulo or not titulo.text.strip():
+                return False
 
-            try:
+            # Equivalente a $x(xpath)[0].click() no Console do Chrome.
+            d.execute_script("arguments[0].click();", titulo)
+            print('Clique JavaScript realizado no título.', flush=True)
+            return True
 
-                if XPATH_APRENDIDO:
+        # Aguarda o título carregar e realiza apenas um clique bem-sucedido.
+        try:
+            espera().until(expandir_pelo_titulo)
+        except TimeoutException:
+            return falha('Título de expansão não localizado ou indisponível.', etapa)
 
-                    clicar(XPATH_APRENDIDO, segundos=5)
+        # Depois do clique, aguarda o conteúdo, sem clicar outra vez.
+        try:
+            texto = espera().until(lambda d: capturar_texto(INFORMACOES))
+        except TimeoutException:
+            return falha('Clique no título realizado, mas as informações não carregaram.', etapa)
 
-                else:
-
-                    cabecalho = localizar(CABECALHO)
-
-                    # Procura o elemento que contém o título.
-
-                    elementos = cabecalho.find_elements(
-                        By.XPATH,
-                        ".//*[text()[normalize-space(.) != '']]"
-                    )
-
-                    titulo = cabecalho
-
-                    for elemento in elementos:
-
-                        if (
-                            elemento.is_displayed()
-                            and re.search(
-                                r'[A-Za-zÀ-ÿ]{3,}',
-                                elemento.text
-                            )
-                        ):
-
-                            titulo = elemento
-                            break
-
-                    driver.execute_script(
-                        """
-                        arguments[0].scrollIntoView({
-                            block: 'center',
-                            inline: 'nearest'
-                        });
-                        """,
-                        titulo
-                    )
-
-                    titulo.click()
-
-                texto = espera(5).until(
-                    lambda d: capturar_texto(INFORMACOES)
-                )
-
-                print('Expansão automática realizada.')
-
-            except (
-                TimeoutException,
-                ElementClickInterceptedException,
-                ElementNotInteractableException,
-                StaleElementReferenceException
-            ):
-
-                texto = False
-
-        # 7. IDENTIFICAR CLIQUE MANUAL
-
-        if not texto:
-
-            if HEADLESS:
-
-                print(
-                    'Expansão automática falhou. '
-                    'Execute com HEADLESS=false.'
-                )
-
-                return falha('Expansão automática falhou.', etapa)
-
-            etapa = 'Identificar clique manual'
-
-            painel = localizar(PAINEL)
-
-            driver.execute_script(
-                """
-                const painel = arguments[0];
-
-                window.__cliqueC6 = null;
-
-                function gerarXPath(elemento) {
-
-                    const partes = [];
-
-                    while (
-                        elemento &&
-                        elemento.nodeType === 1
-                    ) {
-
-                        const nome = elemento.localName;
-
-                        let indice = 1;
-
-                        let anterior =
-                            elemento.previousElementSibling;
-
-                        while (anterior) {
-
-                            if (anterior.localName === nome) {
-                                indice++;
-                            }
-
-                            anterior =
-                                anterior.previousElementSibling;
-                        }
-
-                        partes.unshift(
-                            "*[local-name()='" +
-                            nome +
-                            "'][" +
-                            indice +
-                            "]"
-                        );
-
-                        elemento = elemento.parentElement;
-                    }
-
-                    return '/' + partes.join('/');
-                }
-
-                document.addEventListener(
-                    'click',
-                    function(evento) {
-
-                        if (
-                            evento.isTrusted &&
-                            painel.contains(evento.target)
-                        ) {
-
-                            const alvo = evento.target;
-                            const posicao =
-                                alvo.getBoundingClientRect();
-
-                            window.__cliqueC6 = {
-
-                                xpath: gerarXPath(alvo),
-
-                                tag: alvo.localName,
-
-                                classe: alvo.getAttribute('class'),
-
-                                offsetX: evento.clientX - posicao.left,
-
-                                offsetY: evento.clientY - posicao.top
-
-                            };
-                        }
-                    },
-                    true
-                );
-                """,
-                painel
-            )
-
-            print('\n====================================')
-            print('CLIQUE MANUAL NECESSÁRIO')
-            print('====================================')
-            print('Expanda o campo manualmente no navegador.')
-            print('Aguardando identificação do clique...\n')
-
-            texto = espera(120).until(
-                lambda d: capturar_texto(INFORMACOES)
-            )
-
-            clique = driver.execute_script(
-                "return window.__cliqueC6;"
-            )
-
-            if clique:
-
-                print('\n====================================')
-                print('ELEMENTO IDENTIFICADO')
-                print('====================================')
-
-                print(f"XPath: {clique['xpath']}")
-                print(f"Tag: {clique['tag']}")
-                print(f"Classe: {clique['classe']}")
-                print(f"Offset X: {clique['offsetX']}")
-                print(f"Offset Y: {clique['offsetY']}")
-
-                print('====================================\n')
-
-            else:
-
-                print(
-                    'Dados capturados, mas o clique '
-                    'não foi identificado.'
-                )
+        print('Expansão automática realizada.', flush=True)
 
         # 8. CAPTURAR INFORMAÇÕES
 
